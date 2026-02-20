@@ -1,0 +1,947 @@
+// ImageJ Macro: Detection for LIGHT wells on LIGHT background
+// Optimized for subtle brightness differences on white/bright backgrounds
+// Version 2.2 - Light-on-Light Detection with Radius Filtering
+
+requires("1.53f");
+
+print("\\Clear");
+print("=== Light-on-Light Well Detection v2.2 ===");
+
+// ===========================================================
+// STEP 0: Convert TIF to JPEG if needed
+// ===========================================================
+originalTitle = getTitle();
+if (endsWith(toLowerCase(originalTitle), ".tif") || endsWith(toLowerCase(originalTitle), ".tiff")) {
+    print("\nSTEP 0: Converting TIF to JPEG...");
+    print("  Original format: " + originalTitle);
+    
+    // Get the image ID and convert to RGB if needed
+    tempID = getImageID();
+    
+    // Convert to RGB (JPEG requires RGB)
+    if (bitDepth() != 24) {
+        run("RGB Color");
+    }
+    
+    // Create new filename with .jpg extension
+    newTitle = replace(originalTitle, ".tif", ".jpg");
+    newTitle = replace(newTitle, ".tiff", ".jpg");
+    newTitle = replace(newTitle, ".TIF", ".jpg");
+    newTitle = replace(newTitle, ".TIFF", ".jpg");
+    
+    // Save as JPEG
+    saveAs("Jpeg", getDirectory("image") + newTitle);
+    
+    print("  ✓ Converted to: " + newTitle);
+    print("  Continuing with JPEG version...\n");
+}
+
+// CONFIGURABLE PARAMETERS FOR RADIUS FILTERING
+MIN_RADIUS_FRACTION = 0.5;  // Minimum allowed radius as fraction of median (50%)
+MAX_RADIUS_FRACTION = 1.5;  // Maximum allowed radius as fraction of median (150%)
+
+// Store original image
+originalID = getImageID();
+originalTitle = getTitle();
+getDimensions(imgWidth, imgHeight, channels, slices, frames);
+
+// ===========================================================
+// FUNCTION: edgeBasedPreProcess()
+// Edge detection works better for light-on-light than intensity
+// ===========================================================
+function edgeBasedPreProcess() {
+    selectImage(originalID);
+    run("Duplicate...", "title=EdgeDetect");
+    edgeID = getImageID();
+    
+    run("8-bit");
+    
+    print("  → Finding edges with Sobel filter...");
+    run("Find Edges");
+    
+    // Enhance the edge map
+    run("Enhance Contrast...", "saturated=1.0 normalize");
+    
+    return edgeID;
+}
+
+// ===========================================================
+// FUNCTION: intensityPreProcess()
+// Standard intensity-based preprocessing for light wells
+// ===========================================================
+function intensityPreProcess() {
+    selectImage(originalID);
+    run("Duplicate...", "title=Intensity");
+    intensityID = getImageID();
+    
+    run("8-bit");
+    
+    print("  → Inverting to make wells dark...");
+    run("Invert");
+    
+    print("  → Subtracting background...");
+    run("Subtract Background...", "rolling=50");
+    
+    print("  → Enhancing contrast...");
+    run("Enhance Contrast...", "saturated=2.0 normalize");
+    
+    print("  → Smoothing...");
+    run("Gaussian Blur...", "sigma=1.5");
+    
+    return intensityID;
+}
+
+// ===========================================================
+// FUNCTION: variancePreProcess()
+// Local variance can detect subtle texture differences
+// ===========================================================
+function variancePreProcess() {
+    selectImage(originalID);
+    run("Duplicate...", "title=Variance");
+    varID = getImageID();
+    
+    run("8-bit");
+    
+    print("  → Computing variance map...");
+    run("Variance...", "radius=3");
+    
+    run("Enhance Contrast...", "saturated=1.0 normalize");
+    
+    return varID;
+}
+
+// ===========================================================
+// FUNCTION: attemptDetection()
+// Try detection with multiple threshold methods
+// ===========================================================
+function attemptDetection(sourceID, minSize, maxSize, useInvert) {
+    selectImage(sourceID);
+    
+    thresholdMethods = newArray("Triangle", "Otsu", "Huang", "MaxEntropy", "Moments", "Yen");
+    bestCount = 0;
+    bestResults = newArray(0);
+    
+    for (m = 0; m < thresholdMethods.length; m++) {
+        selectImage(sourceID);
+        run("Duplicate...", "title=TestMask");
+        
+        // For light wells, we want dark mode (since we inverted or using edges)
+        setAutoThreshold(thresholdMethods[m] + " dark");
+        run("Convert to Mask");
+        
+        if (useInvert == 1) {
+            run("Invert");
+        }
+        
+        run("Fill Holes");
+        run("Close-");  // Connect nearby edges
+        
+        run("Set Measurements...", "area centroid fit shape redirect=None decimal=3");
+        run("Analyze Particles...", "size=" + minSize + "-" + maxSize + " circularity=0.15-1.00 display clear");
+        
+        found = nResults;
+        
+        if (found > bestCount && found <= 90) {  // Cap at 90 to catch all wells
+            bestCount = found;
+            // Store results
+            bestResults = newArray(found * 5);
+            for (i = 0; i < found; i++) {
+                bestResults[i*5] = getResult("X", i);
+                bestResults[i*5+1] = getResult("Y", i);
+                bestResults[i*5+2] = getResult("Major", i);
+                bestResults[i*5+3] = getResult("Minor", i);
+                bestResults[i*5+4] = getResult("Circ.", i);
+            }
+        }
+        
+        close("TestMask");
+    }
+    
+    // Restore best results to Results table
+    run("Clear Results");
+    if (bestCount > 0) {
+        for (i = 0; i < bestCount; i++) {
+            setResult("X", i, bestResults[i*5]);
+            setResult("Y", i, bestResults[i*5+1]);
+            setResult("Major", i, bestResults[i*5+2]);
+            setResult("Minor", i, bestResults[i*5+3]);
+            setResult("Circ.", i, bestResults[i*5+4]);
+        }
+        updateResults();
+    }
+    
+    return bestCount;
+}
+
+// ===========================================================
+// FUNCTION: estimateWellSize()
+// ===========================================================
+function estimateWellSize() {
+    expectedDiameter = imgWidth / 12;
+    expectedRadius = expectedDiameter / 2;
+    expectedArea = PI * expectedRadius * expectedRadius;
+    
+    minArea = expectedArea * 0.1;  // Very permissive for faint wells
+    maxArea = expectedArea * 5.0;  // Allow larger variation
+    
+    print("  Expected well diameter: " + d2s(expectedDiameter, 1) + " pixels");
+    print("  Size filter: " + d2s(minArea, 0) + " - " + d2s(maxArea, 0) + " pixels²");
+    
+    return newArray(minArea, maxArea, expectedRadius);
+}
+
+// ===========================================================
+// STEP 1: Estimate well size
+// ===========================================================
+print("\nSTEP 1: Estimating well size from image...");
+sizeParams = estimateWellSize();
+minSize = sizeParams[0];
+maxSize = sizeParams[1];
+expectedRadius = sizeParams[2];
+
+// ===========================================================
+// STEP 2: Try multiple preprocessing approaches
+// ===========================================================
+print("\nSTEP 2: Trying multiple preprocessing strategies...");
+
+numDetected = 0;
+bestMethod = "";
+bestResults = newArray(0);  // Store best results globally
+
+// Strategy 1: Intensity-based (inverted)
+print("\n  Strategy 1: Intensity-based detection (inverted)...");
+intensityID = intensityPreProcess();
+found = attemptDetection(intensityID, minSize, maxSize, 0);
+print("    → Found " + found + " wells");
+if (found > numDetected) {
+    numDetected = found;
+    bestMethod = "Intensity (inverted)";
+    // Store these results
+    bestResults = newArray(found * 5);
+    for (i = 0; i < found; i++) {
+        bestResults[i*5] = getResult("X", i);
+        bestResults[i*5+1] = getResult("Y", i);
+        bestResults[i*5+2] = getResult("Major", i);
+        bestResults[i*5+3] = getResult("Minor", i);
+        bestResults[i*5+4] = getResult("Circ.", i);
+    }
+}
+
+// Strategy 2: Edge-based
+print("\n  Strategy 2: Edge-based detection...");
+edgeID = edgeBasedPreProcess();
+found = attemptDetection(edgeID, minSize, maxSize, 0);
+print("    → Found " + found + " wells");
+if (found > numDetected && found >= numDetected * 0.8) {  // Prefer edges if close
+    numDetected = found;
+    bestMethod = "Edge detection";
+    bestResults = newArray(found * 5);
+    for (i = 0; i < found; i++) {
+        bestResults[i*5] = getResult("X", i);
+        bestResults[i*5+1] = getResult("Y", i);
+        bestResults[i*5+2] = getResult("Major", i);
+        bestResults[i*5+3] = getResult("Minor", i);
+        bestResults[i*5+4] = getResult("Circ.", i);
+    }
+}
+
+// Strategy 3: Variance-based
+print("\n  Strategy 3: Variance-based detection...");
+varID = variancePreProcess();
+found = attemptDetection(varID, minSize, maxSize, 0);
+print("    → Found " + found + " wells");
+if (found > numDetected) {
+    numDetected = found;
+    bestMethod = "Variance map";
+    bestResults = newArray(found * 5);
+    for (i = 0; i < found; i++) {
+        bestResults[i*5] = getResult("X", i);
+        bestResults[i*5+1] = getResult("Y", i);
+        bestResults[i*5+2] = getResult("Major", i);
+        bestResults[i*5+3] = getResult("Minor", i);
+        bestResults[i*5+4] = getResult("Circ.", i);
+    }
+}
+
+// Strategy 4: CLAHE on original (inverted)
+if (numDetected < 40) {
+    print("\n  Strategy 4: CLAHE enhancement (inverted)...");
+    selectImage(originalID);
+    run("Duplicate...", "title=CLAHE");
+    run("8-bit");
+    run("Enhance Local Contrast (CLAHE)", "blocksize=127 histogram=256 maximum=3 mask=*None*");
+    run("Invert");
+    claheID = getImageID();
+    
+    found = attemptDetection(claheID, minSize, maxSize, 0);
+    print("    → Found " + found + " wells");
+    if (found > numDetected) {
+        numDetected = found;
+        bestMethod = "CLAHE (inverted)";
+        bestResults = newArray(found * 5);
+        for (i = 0; i < found; i++) {
+            bestResults[i*5] = getResult("X", i);
+            bestResults[i*5+1] = getResult("Y", i);
+            bestResults[i*5+2] = getResult("Major", i);
+            bestResults[i*5+3] = getResult("Minor", i);
+            bestResults[i*5+4] = getResult("Circ.", i);
+        }
+    }
+    close(claheID);
+}
+
+// Last resort: Very permissive on best method so far
+if (numDetected < 30) {
+    print("\n  Strategy 5: Ultra-permissive detection...");
+    ultraMin = minSize * 0.1;
+    ultraMax = maxSize * 4;
+    
+    found = attemptDetection(intensityID, ultraMin, ultraMax, 0);
+    print("    → Found " + found + " objects");
+    if (found >= 30 && found <= 90) {
+        numDetected = found;
+        bestMethod = "Ultra-permissive";
+        bestResults = newArray(found * 5);
+        for (i = 0; i < found; i++) {
+            bestResults[i*5] = getResult("X", i);
+            bestResults[i*5+1] = getResult("Y", i);
+            bestResults[i*5+2] = getResult("Major", i);
+            bestResults[i*5+3] = getResult("Minor", i);
+            bestResults[i*5+4] = getResult("Circ.", i);
+        }
+    }
+}
+
+print("\n  ✓ Best result: " + numDetected + " wells using '" + bestMethod + "'");
+
+// Restore best results to Results table
+run("Clear Results");
+if (numDetected > 0) {
+    for (i = 0; i < numDetected; i++) {
+        setResult("X", i, bestResults[i*5]);
+        setResult("Y", i, bestResults[i*5+1]);
+        setResult("Major", i, bestResults[i*5+2]);
+        setResult("Minor", i, bestResults[i*5+3]);
+        setResult("Circ.", i, bestResults[i*5+4]);
+    }
+    updateResults();
+}
+
+// Clean up preprocessing images
+close(intensityID);
+close(edgeID);
+close(varID);
+
+if (numDetected < 10) {
+    print("\n  ⚠️ WARNING: Very few wells detected (" + numDetected + ")");
+    print("  Continuing with grid inference...");
+}
+
+// ===========================================================
+// STEP 3: Extract well data and compute initial median radius
+// ===========================================================
+print("\nSTEP 3: Extracting well data and computing median radius...");
+
+detectedX = newArray(numDetected);
+detectedY = newArray(numDetected);
+detectedR = newArray(numDetected);
+detectedCirc = newArray(numDetected);
+detectedValid = newArray(numDetected);
+
+for (i = 0; i < numDetected; i++) {
+    detectedX[i] = getResult("X", i);
+    detectedY[i] = getResult("Y", i);
+    major = getResult("Major", i);
+    minor = getResult("Minor", i);
+    detectedR[i] = (major + minor) / 4;
+    detectedCirc[i] = getResult("Circ.", i);
+    detectedValid[i] = 1;
+}
+
+// Calculate initial median radius from ALL detections
+allRadii = newArray(numDetected);
+for (i = 0; i < numDetected; i++) {
+    allRadii[i] = detectedR[i];
+}
+Array.sort(allRadii);
+initialMedianRadius = allRadii[floor(allRadii.length / 2)];
+
+print("  Initial median radius: " + d2s(initialMedianRadius, 2) + " pixels");
+
+// ===========================================================
+// STEP 3.5: RADIUS-BASED FILTERING (NEW)
+// ===========================================================
+print("\nSTEP 3.5: Applying radius-based filtering...");
+print("  Min allowed radius: " + d2s(MIN_RADIUS_FRACTION, 2) + "x median = " + 
+      d2s(initialMedianRadius * MIN_RADIUS_FRACTION, 2) + " pixels");
+print("  Max allowed radius: " + d2s(MAX_RADIUS_FRACTION, 2) + "x median = " + 
+      d2s(initialMedianRadius * MAX_RADIUS_FRACTION, 2) + " pixels");
+
+minAllowedRadius = initialMedianRadius * MIN_RADIUS_FRACTION;
+maxAllowedRadius = initialMedianRadius * MAX_RADIUS_FRACTION;
+
+radiusFiltered = 0;
+for (i = 0; i < numDetected; i++) {
+    if (detectedR[i] < minAllowedRadius || detectedR[i] > maxAllowedRadius) {
+        detectedValid[i] = 0;
+        radiusFiltered++;
+    }
+}
+
+print("  Filtered " + radiusFiltered + " detections outside radius range");
+print("    (" + radiusFiltered + " small specks or large artifacts removed)");
+
+// Recompute median radius from cleaned detections
+validRadii = newArray(0);
+for (i = 0; i < numDetected; i++) {
+    if (detectedValid[i] == 1) {
+        validRadii = Array.concat(validRadii, detectedR[i]);
+    }
+}
+
+if (validRadii.length > 0) {
+    Array.sort(validRadii);
+    cleanedMedianRadius = validRadii[floor(validRadii.length / 2)];
+    print("  Recomputed median radius (after filtering): " + d2s(cleanedMedianRadius, 2) + " pixels");
+} else {
+    cleanedMedianRadius = initialMedianRadius;
+    print("  ⚠️ Warning: All detections filtered out, using initial median");
+}
+
+// ===========================================================
+// STEP 4: Additional circularity filtering
+// ===========================================================
+print("\nSTEP 4: Additional filtering...");
+
+// Filter by circularity if we have many detections
+if (numDetected > 50) {
+    circFiltered = 0;
+    for (i = 0; i < numDetected; i++) {
+        if (detectedValid[i] == 1 && detectedCirc[i] < 0.3) {
+            detectedValid[i] = 0;
+            circFiltered++;
+        }
+    }
+    print("  Filtered " + circFiltered + " additional low-circularity objects");
+}
+
+// Count valid detections
+validCount = 0;
+for (i = 0; i < numDetected; i++) {
+    if (detectedValid[i] == 1) validCount++;
+}
+print("  Final valid wells: " + validCount + " (removed " + (numDetected - validCount) + " total outliers)");
+
+// ===========================================================
+// STEP 5: Estimate grid parameters using cleaned data
+// ===========================================================
+print("\nSTEP 5: Estimating grid parameters from cleaned detections...");
+
+// Use the cleaned median radius for all wells
+uniformRadius = cleanedMedianRadius;
+print("  Uniform well radius: " + d2s(uniformRadius, 2) + " pixels (will be used for all 60 wells)");
+
+// Robust spacing estimation using nearest neighbors (only valid detections)
+allDistancesX = newArray(0);
+allDistancesY = newArray(0);
+
+for (i = 0; i < numDetected; i++) {
+    if (detectedValid[i] == 0) continue;
+    
+    for (j = i+1; j < numDetected; j++) {
+        if (detectedValid[j] == 0) continue;
+        
+        dx = abs(detectedX[j] - detectedX[i]);
+        dy = abs(detectedY[j] - detectedY[i]);
+        
+        // Collect horizontal spacings (same row)
+        if (dy < uniformRadius * 0.8 && dx > uniformRadius * 1.5 && dx < imgWidth * 0.25) {
+            allDistancesX = Array.concat(allDistancesX, dx);
+        }
+        
+        // Collect vertical spacings (same column)
+        if (dx < uniformRadius * 0.8 && dy > uniformRadius * 1.5 && dy < imgHeight * 0.25) {
+            allDistancesY = Array.concat(allDistancesY, dy);
+        }
+    }
+}
+
+// Use lower quartile for spacing (nearest neighbor spacing)
+if (allDistancesX.length > 5) {
+    Array.sort(allDistancesX);
+    horizSpacing = allDistancesX[floor(allDistancesX.length * 0.25)];
+} else {
+    horizSpacing = imgWidth / 11;
+    print("  ⚠️ Using fallback horizontal spacing");
+}
+
+if (allDistancesY.length > 5) {
+    Array.sort(allDistancesY);
+    vertSpacing = allDistancesY[floor(allDistancesY.length * 0.25)];
+} else {
+    vertSpacing = imgHeight / 7;
+    print("  ⚠️ Using fallback vertical spacing");
+}
+
+print("  Horizontal spacing: " + d2s(horizSpacing, 2) + " pixels");
+print("  Vertical spacing: " + d2s(vertSpacing, 2) + " pixels");
+
+// ===========================================================
+// STEP 6: Initialize grid
+// ===========================================================
+print("\nSTEP 6: Building 6×10 grid...");
+
+rows = newArray("A", "B", "C", "D", "E", "F");
+numRows = 6; numCols = 10;
+
+// Find grid origin from upper-left corner (only valid detections)
+minX = imgWidth; minY = imgHeight;
+for (i = 0; i < numDetected; i++) {
+    if (detectedValid[i] == 0) continue;
+    if (detectedX[i] < minX) minX = detectedX[i];
+    if (detectedY[i] < minY) minY = detectedY[i];
+}
+
+// Initialize grid arrays
+gridCenterX = newArray(60);
+gridCenterY = newArray(60);
+gridRadius = newArray(60);
+gridDetected = newArray(60);
+gridNames = newArray(60);
+
+idx = 0;
+for (row = 0; row < numRows; row++) {
+    for (col = 0; col < numCols; col++) {
+        gridCenterX[idx] = minX + (col * horizSpacing);
+        gridCenterY[idx] = minY + (row * vertSpacing);
+        gridRadius[idx] = uniformRadius;  // Use uniform radius for all wells
+        gridDetected[idx] = 0;
+        gridNames[idx] = rows[row] + (col + 1);
+        idx++;
+    }
+}
+
+// ===========================================================
+// STEP 7: Assign detected wells to grid (only valid detections)
+// ===========================================================
+print("\nSTEP 7: Assigning wells to grid...");
+
+assignmentThreshold = horizSpacing * 0.55;
+
+for (i = 0; i < numDetected; i++) {
+    if (detectedValid[i] == 0) continue;  // Skip filtered detections
+    
+    minDist = 999999;
+    bestGridIdx = -1;
+    
+    for (g = 0; g < 60; g++) {
+        dx = detectedX[i] - gridCenterX[g];
+        dy = detectedY[i] - gridCenterY[g];
+        dist = sqrt(dx*dx + dy*dy);
+        
+        if (dist < minDist) {
+            minDist = dist;
+            bestGridIdx = g;
+        }
+    }
+    
+    if (bestGridIdx >= 0 && minDist < assignmentThreshold) {
+        if (gridDetected[bestGridIdx] == 0) {
+            gridCenterX[bestGridIdx] = detectedX[i];
+            gridCenterY[bestGridIdx] = detectedY[i];
+            // Keep uniform radius - don't update it
+            gridDetected[bestGridIdx] = 1;
+        }
+    }
+}
+
+numAssigned = 0;
+for (g = 0; g < 60; g++) {
+    if (gridDetected[g] == 1) numAssigned++;
+}
+print("  ✓ Assigned " + numAssigned + " / 60 wells");
+
+// ===========================================================
+// STEP 8: Multi-pass inference for missing wells
+// ===========================================================
+print("\nSTEP 8: Inferring missing wells...");
+
+for (pass = 0; pass < 10; pass++) {
+    inferred = 0;
+    
+    for (row = 0; row < numRows; row++) {
+        for (col = 0; col < numCols; col++) {
+            idx = row * numCols + col;
+            
+            if (gridDetected[idx] == 0) {
+                sumX = 0; sumY = 0; count = 0;
+                
+                // Check left neighbor
+                if (col > 0) {
+                    nIdx = row * numCols + (col - 1);
+                    if (gridDetected[nIdx] > 0) {
+                        sumX += gridCenterX[nIdx] + horizSpacing;
+                        sumY += gridCenterY[nIdx];
+                        count++;
+                    }
+                }
+                
+                // Check right neighbor
+                if (col < numCols - 1) {
+                    nIdx = row * numCols + (col + 1);
+                    if (gridDetected[nIdx] > 0) {
+                        sumX += gridCenterX[nIdx] - horizSpacing;
+                        sumY += gridCenterY[nIdx];
+                        count++;
+                    }
+                }
+                
+                // Check top neighbor
+                if (row > 0) {
+                    nIdx = (row - 1) * numCols + col;
+                    if (gridDetected[nIdx] > 0) {
+                        sumX += gridCenterX[nIdx];
+                        sumY += gridCenterY[nIdx] + vertSpacing;
+                        count++;
+                    }
+                }
+                
+                // Check bottom neighbor
+                if (row < numRows - 1) {
+                    nIdx = (row + 1) * numCols + col;
+                    if (gridDetected[nIdx] > 0) {
+                        sumX += gridCenterX[nIdx];
+                        sumY += gridCenterY[nIdx] - vertSpacing;
+                        count++;
+                    }
+                }
+                
+                if (count >= 1) {
+                    gridCenterX[idx] = sumX / count;
+                    gridCenterY[idx] = sumY / count;
+                    gridDetected[idx] = 2;
+                    inferred++;
+                }
+            }
+        }
+    }
+    
+    if (inferred == 0) break;
+    print("  Pass " + (pass+1) + ": inferred " + inferred + " wells");
+}
+
+// Count statistics
+numInferred = 0;
+numMissing = 0;
+missingWells = newArray(0);
+
+for (g = 0; g < 60; g++) {
+    if (gridDetected[g] == 2) numInferred++;
+    if (gridDetected[g] == 0) {
+        numMissing++;
+        missingWells = Array.concat(missingWells, gridNames[g]);
+    }
+}
+
+print("  ✓ Inferred " + numInferred + " wells");
+if (numMissing > 0) {
+    missingStr = "";
+    for (i = 0; i < missingWells.length; i++) {
+        missingStr += missingWells[i];
+        if (i < missingWells.length - 1) missingStr += ", ";
+    }
+    print("  ⚠️ Missing " + numMissing + " wells: " + missingStr);
+}
+
+// ===========================================================
+// STEP 9: Create color-coded ROIs
+// ===========================================================
+print("\nSTEP 9: Creating ROIs...");
+
+selectImage(originalID);
+roiManager("Reset");
+
+for (g = 0; g < 60; g++) {
+    centerX = gridCenterX[g];
+    centerY = gridCenterY[g];
+    radius = gridRadius[g];
+    
+    makeOval(centerX - radius, centerY - radius, 2 * radius, 2 * radius);
+    roiManager("Add");
+    roiManager("Select", g);
+    roiManager("Rename", gridNames[g]);
+    
+    // Color code
+    if (gridDetected[g] == 1) {
+        roiManager("Set Color", "green");
+    } else if (gridDetected[g] == 2) {
+        roiManager("Set Color", "yellow");
+    } else {
+        roiManager("Set Color", "red");
+    }
+}
+
+// Add 10 background reference circles at bottom
+print("  Adding 10 background reference ROIs...");
+bgRadius = uniformRadius;
+bgY = imgHeight - uniformRadius - 20;  // 20 pixels from bottom
+
+// Calculate spacing for 10 background wells
+// Distribute them evenly across the image width with some margin
+marginX = uniformRadius * 2;  // Margin from edges
+availableWidth = imgWidth - (2 * marginX);
+bgSpacing = availableWidth / 9;  // Space between 10 wells
+
+for (b = 0; b < 10; b++) {
+    bgCenterX = marginX + (b * bgSpacing);
+    
+    makeOval(bgCenterX - bgRadius, bgY - bgRadius, 2 * bgRadius, 2 * bgRadius);
+    roiManager("Add");
+    roiManager("Select", 60 + b);  // ROIs 60-69
+    roiManager("Rename", "Background_" + (b + 1));
+    roiManager("Set Color", "cyan");
+}
+
+print("  ✓ Created 60 well ROIs + 10 background ROIs");
+
+roiManager("Show All");
+run("Labels...", "color=white font=12 show draw");
+
+// ===========================================================
+// STEP 10: Measure all 60 wells + 10 background ROIs
+// ===========================================================
+print("\nSTEP 10: Measuring integrated density for all wells + background...");
+
+selectImage(originalID);
+roiManager("Deselect");
+run("Set Measurements...", "area mean integrated redirect=None decimal=3");
+
+// Clear any existing results
+run("Clear Results");
+
+// Measure each ROI individually (60 wells + 10 background)
+for (g = 0; g < 70; g++) {
+    roiManager("Select", g);
+    run("Measure");
+}
+
+// Add well names and detection status to results
+for (g = 0; g < 60; g++) {
+    setResult("Well", g, gridNames[g]);
+    if (gridDetected[g] == 1) {
+        setResult("Status", g, "Detected");
+    } else if (gridDetected[g] == 2) {
+        setResult("Status", g, "Inferred");
+    } else {
+        setResult("Status", g, "Missing");
+    }
+}
+
+// Add 10 background rows at the end (rows 60-69)
+for (b = 0; b < 10; b++) {
+    setResult("Well", 60 + b, "Background_" + (b + 1));
+    setResult("Status", 60 + b, "Reference");
+}
+
+updateResults();
+
+print("  ✓ Measured 60 wells + 10 background references");
+print("  Results include: Area, Mean, IntDen, Well ID, Status");
+print("  Background ROIs are in rows 61-70 (cyan circles at bottom)");
+
+// ===========================================================
+// STEP 11: Summary
+// ===========================================================
+print("\n=== DETECTION SUMMARY ===");
+print("Initial detections: " + numDetected);
+print("Radius outliers removed: " + radiusFiltered);
+print("Final valid detections: " + validCount);
+print("Wells assigned to grid: " + numAssigned + " / 60 (" + d2s(numAssigned/60*100, 1) + "%)");
+print("Wells inferred: " + numInferred);
+print("Wells missing: " + numMissing);
+print("\nColor coding:");
+print("  🟢 GREEN = Detected");
+print("  🟡 YELLOW = Inferred");
+print("  🔴 RED = Missing");
+
+if (numAssigned >= 45) {
+    print("\n✓ Excellent detection rate!");
+} else if (numAssigned >= 30) {
+    print("\n✓ Good detection. Check inferred wells.");
+} else {
+    print("\n⚠️ Low detection. Manual review recommended.");
+}
+
+print("\n✓ All 60 wells + background measured!");
+print("✓ Check Results table for IntDen values");
+print("✓ Background references are in rows 61-70 (cyan circles at bottom)");
+
+// ===========================================================
+// STEP 12: Column-based X-coordinate Alignment
+// ===========================================================
+print("\n=== STEP 12: Aligning well centers to column medians ===");
+
+// Group wells by columns (column 1-10 corresponds to idx % 10)
+// Column 1: wells 1,11,21,31,41,51 (idx 0,10,20,30,40,50)
+// Column 2: wells 2,12,22,32,42,52 (idx 1,11,21,31,41,51)
+// etc.
+
+columnXCoords = newArray(10);  // Store median X for each column
+columnCount = newArray(10);    // Count wells per column
+for (c = 0; c < 10; c++) {
+    columnXCoords[c] = 0;
+    columnCount[c] = 0;
+}
+
+// Step 12.1: Collect all X-coordinates for each column
+print("  Step 12.1: Collecting X-coordinates for each column...");
+columnData = newArray(0);  // Will store column index and X coord pairs
+
+for (g = 0; g < 60; g++) {
+    col = g % 10;  // Column index (0-9)
+    columnData = Array.concat(columnData, col);
+    columnData = Array.concat(columnData, gridCenterX[g]);
+}
+
+// Step 12.2: Calculate median X-coordinate for each column
+print("  Step 12.2: Calculating median X-coordinate for each column...");
+columnMedians = newArray(10);
+
+for (c = 0; c < 10; c++) {
+    // Collect all X coords for this column
+    colXs = newArray(0);
+    for (g = 0; g < 60; g++) {
+        if (g % 10 == c) {
+            colXs = Array.concat(colXs, gridCenterX[g]);
+        }
+    }
+    
+    // Calculate median
+    Array.sort(colXs);
+    if (colXs.length > 0) {
+        columnMedians[c] = colXs[floor(colXs.length / 2)];
+        print("    Column " + (c+1) + ": median X = " + d2s(columnMedians[c], 2) + " pixels");
+    }
+}
+
+// Step 12.3: Calculate standard deviation for each column and filter
+print("  Step 12.3: Filtering wells outside 1 standard deviation...");
+columnFilteredCount = 0;
+
+for (c = 0; c < 10; c++) {
+    // Collect X coords for this column again
+    colXs = newArray(0);
+    colIndices = newArray(0);
+    
+    for (g = 0; g < 60; g++) {
+        if (g % 10 == c) {
+            colXs = Array.concat(colXs, gridCenterX[g]);
+            colIndices = Array.concat(colIndices, g);
+        }
+    }
+    
+    // Calculate standard deviation
+    mean = 0;
+    for (i = 0; i < colXs.length; i++) {
+        mean += colXs[i];
+    }
+    mean = mean / colXs.length;
+    
+    variance = 0;
+    for (i = 0; i < colXs.length; i++) {
+        diff = colXs[i] - mean;
+        variance += diff * diff;
+    }
+    stdDev = sqrt(variance / colXs.length);
+    
+    print("    Column " + (c+1) + ": std dev = " + d2s(stdDev, 2) + " pixels");
+    
+    // Filter wells outside 1 std dev from median
+    lowerBound = columnMedians[c] - stdDev;
+    upperBound = columnMedians[c] + stdDev;
+    
+    for (i = 0; i < colIndices.length; i++) {
+        g = colIndices[i];
+        if (gridCenterX[g] < lowerBound || gridCenterX[g] > upperBound) {
+            print("      Filtering well " + gridNames[g] + " (X=" + d2s(gridCenterX[g], 2) + " outside range)");
+            columnFilteredCount++;
+            // Mark as filtered by setting a flag (we'll skip alignment for these)
+            gridDetected[g] = -1;  // Use -1 to mark as filtered
+        }
+    }
+}
+
+print("  Total wells filtered: " + columnFilteredCount);
+
+// Step 12.4: Align well centers to column medians
+print("  Step 12.4: Aligning remaining well centers to column medians...");
+alignedCount = 0;
+
+for (g = 0; g < 60; g++) {
+    if (gridDetected[g] != -1) {  // Only align non-filtered wells
+        col = g % 10;
+        oldX = gridCenterX[g];
+        gridCenterX[g] = columnMedians[col];
+        
+        if (abs(oldX - columnMedians[col]) > 0.1) {  // Only count if actually moved
+            alignedCount++;
+        }
+    }
+}
+
+print("  ✓ Aligned " + alignedCount + " wells to their column medians");
+
+// Update ROIs with new aligned positions
+print("  Updating ROIs with aligned positions...");
+roiManager("Reset");
+
+for (g = 0; g < 60; g++) {
+    centerX = gridCenterX[g];
+    centerY = gridCenterY[g];
+    radius = gridRadius[g];
+    
+    makeOval(centerX - radius, centerY - radius, 2 * radius, 2 * radius);
+    roiManager("Add");
+    roiManager("Select", g);
+    roiManager("Rename", gridNames[g]);
+    
+    // Color code (update to show filtered wells differently)
+    if (gridDetected[g] == -1) {
+        roiManager("Set Color", "magenta");  // Filtered out
+    } else if (gridDetected[g] == 1) {
+        roiManager("Set Color", "green");
+    } else if (gridDetected[g] == 2) {
+        roiManager("Set Color", "yellow");
+    } else {
+        roiManager("Set Color", "red");
+    }
+}
+
+// Re-add 10 background ROIs at bottom
+bgRadius = uniformRadius;
+bgY = imgHeight - uniformRadius - 20;  // 20 pixels from bottom
+marginX = uniformRadius * 2;  // Margin from edges
+availableWidth = imgWidth - (2 * marginX);
+bgSpacing = availableWidth / 9;  // Space between 10 wells
+
+for (b = 0; b < 10; b++) {
+    bgCenterX = marginX + (b * bgSpacing);
+    
+    makeOval(bgCenterX - bgRadius, bgY - bgRadius, 2 * bgRadius, 2 * bgRadius);
+    roiManager("Add");
+    roiManager("Select", 60 + b);
+    roiManager("Rename", "Background_" + (b + 1));
+    roiManager("Set Color", "cyan");
+}
+
+roiManager("Show All");
+run("Labels...", "color=white font=12 show draw");
+
+print("\n✓ Column-based alignment complete!");
+print("  Updated color coding:");
+print("    🟢 GREEN = Detected & Aligned");
+print("    🟡 YELLOW = Inferred & Aligned");
+print("    🟣 MAGENTA = Filtered (>1 std dev from column median)");
+print("    🔴 RED = Missing");
+
+print("\n=== Detection Complete ===");
